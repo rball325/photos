@@ -645,6 +645,7 @@ class History:
     def __init__(self):
         self.undo_stack, self.redo_stack = [], []
         self.store = os.path.join(UNDO_STORE_ROOT, f"{os.getpid()}")
+        self.on_record = None  # called with the steps of each recorded command
         # Clear out what earlier runs left behind if they didn't exit cleanly.
         try:
             for name in os.listdir(UNDO_STORE_ROOT):
@@ -661,6 +662,8 @@ class History:
         del self.undo_stack[:-self.LIMIT]
         self.redo_stack.clear()
         shutil.rmtree(self.store, ignore_errors=True)  # only undone creations lived there
+        if self.on_record:
+            self.on_record(steps)
 
     def undo_label(self):
         return self.undo_stack[-1][0] if self.undo_stack else None
@@ -1714,6 +1717,7 @@ class DragDropSorter(tk.Tk):
         self.saved_view = {}  # scroll positions read for the folder being loaded
         self._tree_click = False  # the folder being opened was clicked in the tree
         self.history = History()
+        self.history.on_record = self.update_tree_counts
         self.color_busy = False
 
         self.load_config()
@@ -2032,6 +2036,30 @@ class DragDropSorter(tk.Tk):
         except OSError:
             return []
 
+    @staticmethod
+    def tree_label(path):
+        """A tree row's text: the folder name and how many photos are directly in it
+        (not counting its subfolders)."""
+        name = os.path.basename(path) or path
+        try:
+            count = sum(1 for e in os.scandir(path) if not e.name.startswith(".")
+                        and e.name.lower().endswith((".jpg", ".jpeg", ".png")) and e.is_file())
+        except OSError:
+            count = 0
+        return f"📁 {name} ({count})" if count else f"📁 {name}"
+
+    def update_tree_counts(self, steps):
+        """Relabel the tree rows of folders whose photos a command added or removed."""
+        folders = set()
+        for step in steps:
+            for attr in ("src", "dst", "path"):
+                value = getattr(step, attr, None)
+                if isinstance(value, str):
+                    folders.add(os.path.dirname(os.path.normpath(value)))
+        for folder in folders:
+            if self.tree.exists(folder):
+                self.tree.item(folder, text=self.tree_label(folder))
+
     def fill_tree_node(self, path):
         """List a row's subfolders. Rows that have any get a placeholder child so
         they show an expand arrow; their own children are listed when opened."""
@@ -2040,7 +2068,7 @@ class DragDropSorter(tk.Tk):
         self.tree.delete(*self.tree.get_children(path))
         for name in self.subfolders(path):
             child = os.path.join(path, name)
-            self.tree.insert(path, "end", iid=child, text=f"📁 {name}")
+            self.tree.insert(path, "end", iid=child, text=self.tree_label(child))
             if self.subfolders(child):
                 self.tree.insert(child, "end", iid=os.path.join(child, TREE_PLACEHOLDER))
 
@@ -2065,7 +2093,7 @@ class DragDropSorter(tk.Tk):
         if not os.path.isdir(root):
             return
         # The root starts open, and stays closed only if it was closed by hand.
-        self.tree.insert("", "end", iid=root, text=f"📁 {os.path.basename(root) or root}",
+        self.tree.insert("", "end", iid=root, text=self.tree_label(root),
                          open=root in opened or not opened)
         self.fill_tree_node(root)
         for path in sorted(opened, key=len):  # parents before their children
